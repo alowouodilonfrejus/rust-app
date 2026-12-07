@@ -434,5 +434,6 @@ fn help_lists_all_subcommands() {
         .stdout(predicate::str::contains("edit"))
         .stdout(predicate::str::contains("remove"))
         .stdout(predicate::str::contains("clear"))
+        .stdout(predicate::str::contains("serve"))
         .stdout(predicate::str::contains("completions"));
 }

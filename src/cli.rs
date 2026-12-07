@@ -113,6 +113,17 @@ pub enum Command {
     /// Supprime toutes les tâches terminées.
     Clear,
 
+    /// Lance l'interface web locale.
+    Serve {
+        /// Port d'écoute sur 127.0.0.1.
+        #[arg(short, long, default_value_t = 3000)]
+        port: u16,
+
+        /// Ouvre le navigateur une fois le serveur démarré.
+        #[arg(long)]
+        open: bool,
+    },
+
     /// Génère un script de complétion pour un shell.
     Completions {
         /// Shell cible.

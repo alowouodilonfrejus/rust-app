@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Local;
 use clap::{CommandFactory, Parser};
 use clap_complete::Shell;
@@ -17,19 +17,28 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
-    let palette = Palette::new(cli.no_color);
+    let Cli {
+        file,
+        no_color,
+        command,
+    } = Cli::parse();
+    let palette = Palette::new(no_color);
 
-    // La génération de complétion ne doit ni ouvrir ni créer le fichier de tâches.
-    let command = match cli.command {
+    // Les commandes qui ne manipulent pas directement le magasin sont traitées avant.
+    let command = match command {
         Command::Completions { shell } => {
             print_completions(shell);
             return Ok(());
         }
+        Command::Serve { port, open } => {
+            let path = storage_path(file.clone());
+            let store = Store::open(&path)?;
+            return serve(store, path, port, open);
+        }
         command => command,
     };
 
-    let path = storage_path(cli.file);
+    let path = storage_path(file);
     let mut store = Store::open(&path)?;
 
     execute(command, &mut store, &path, palette)
@@ -114,9 +123,19 @@ fn execute(command: Command, store: &mut Store, path: &Path, palette: Palette) -
             }
         }
         Command::Completions { .. } => unreachable!("traité avant l'ouverture du magasin"),
+        Command::Serve { .. } => unreachable!("traité avant l'ouverture du magasin"),
     }
 
     Ok(())
+}
+
+fn serve(store: Store, path: PathBuf, port: u16, open: bool) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("impossible de démarrer le runtime asynchrone")?;
+
+    runtime.block_on(rust_app::web::serve(store, path, port, open))
 }
 
 /// Fichier de stockage : celui fourni par `--file`, sinon le répertoire de données XDG.

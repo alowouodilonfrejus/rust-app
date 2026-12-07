@@ -80,6 +80,21 @@ rust-app completions zsh > ~/.zfunc/_rust-app
 rust-app completions fish > ~/.config/fish/completions/rust-app.fish
 ```
 
+### Interface web locale
+
+```bash
+rust-app serve                 # http://127.0.0.1:3000
+rust-app serve --open          # ouvre aussi le navigateur
+rust-app serve --port 8080     # autre port
+```
+
+Ouvre l'adresse affichée dans ton navigateur. La page permet d'ajouter une
+tâche (titre, priorité, échéance, étiquettes), de la cocher comme terminée, de
+la modifier ou de la supprimer, avec filtres par état et par étiquette. Les
+modifications sont écrites immédiatement dans le même fichier `tasks.json` que
+la CLI. Le serveur n'écoute que sur `127.0.0.1` (pas d'accès réseau externe) et
+s'arrête avec `Ctrl+C`.
+
 ## Développement
 
 ```bash
@@ -97,7 +112,9 @@ src/
 ├── cli.rs      # définition de la CLI (clap)
 ├── task.rs     # Task, Priority, tri et échéances
 ├── store.rs    # chargement/sauvegarde JSON et opérations CRUD
-└── style.rs    # palette ANSI (respecte NO_COLOR et les redirections)
+├── style.rs    # palette ANSI (respecte NO_COLOR et les redirections)
+└── web.rs      # serveur local axum + API JSON
+    └── web/index.html  # interface web (HTML/CSS/JS intégré)
 tests/
 └── cli.rs      # tests d'intégration du binaire
 ```

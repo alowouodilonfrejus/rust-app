@@ -7,3 +7,4 @@ pub mod cli;
 pub mod store;
 pub mod style;
 pub mod task;
+pub mod web;
