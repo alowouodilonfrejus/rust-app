@@ -1,20 +1,28 @@
 use std::path::PathBuf;
 
+use chrono::NaiveDate;
 use clap::{Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 
 use crate::store::Filter;
+use crate::task::{Priority, SortOrder};
 
 /// Gestionnaire de tâches en ligne de commande.
 #[derive(Debug, Parser)]
 #[command(
     name = "rust-app",
     version,
-    about = "Un gestionnaire de tâches en ligne de commande"
+    about = "Un gestionnaire de tâches en ligne de commande",
+    long_about = None
 )]
 pub struct Cli {
     /// Fichier de stockage JSON (par défaut : répertoire de données de l'utilisateur).
     #[arg(long, global = true, value_name = "FICHIER")]
     pub file: Option<PathBuf>,
+
+    /// Désactive la sortie colorée.
+    #[arg(long, global = true)]
+    pub no_color: bool,
 
     #[command(subcommand)]
     pub command: Command,
@@ -26,37 +34,91 @@ pub enum Command {
     Add {
         /// Titre de la tâche.
         title: String,
+
+        /// Priorité de la tâche.
+        #[arg(short, long, value_enum, default_value_t = Priority::Normal)]
+        priority: Priority,
+
+        /// Date limite au format AAAA-MM-JJ.
+        #[arg(short, long, value_name = "AAAA-MM-JJ")]
+        due: Option<NaiveDate>,
+
+        /// Étiquette à associer (répétable).
+        #[arg(short = 't', long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
     },
+
     /// Liste les tâches (en cours par défaut).
     List {
         /// Quelles tâches afficher.
         #[arg(value_enum, default_value_t = ListFilter::Pending)]
         filter: ListFilter,
+
+        /// Ne montrer que les tâches portant cette étiquette.
+        #[arg(short = 't', long = "tag", value_name = "TAG")]
+        tag: Option<String>,
+
+        /// Ordre de tri.
+        #[arg(short, long, value_enum, default_value_t = SortOrder::Smart)]
+        sort: SortOrder,
     },
+
     /// Marque une tâche comme terminée.
     Done {
         /// Identifiant de la tâche.
         id: u64,
     },
+
     /// Rouvre une tâche terminée.
     Reopen {
         /// Identifiant de la tâche.
         id: u64,
     },
-    /// Modifie le titre d'une tâche.
+
+    /// Modifie une tâche (titre, priorité, échéance, étiquettes).
     Edit {
         /// Identifiant de la tâche.
         id: u64,
+
         /// Nouveau titre.
-        title: String,
+        title: Option<String>,
+
+        /// Nouvelle priorité.
+        #[arg(short, long, value_enum)]
+        priority: Option<Priority>,
+
+        /// Nouvelle échéance au format AAAA-MM-JJ.
+        #[arg(short, long, value_name = "AAAA-MM-JJ", conflicts_with = "clear_due")]
+        due: Option<NaiveDate>,
+
+        /// Retire l'échéance.
+        #[arg(long)]
+        clear_due: bool,
+
+        /// Ajoute une étiquette (répétable).
+        #[arg(long = "add-tag", value_name = "TAG")]
+        add_tag: Vec<String>,
+
+        /// Retire une étiquette (répétable).
+        #[arg(long = "remove-tag", value_name = "TAG")]
+        remove_tag: Vec<String>,
     },
+
     /// Supprime une tâche.
     Remove {
         /// Identifiant de la tâche.
         id: u64,
     },
+
     /// Supprime toutes les tâches terminées.
     Clear,
+
+    /// Génère un script de complétion pour un shell.
+    Completions {
+        /// Shell cible.
+        #[arg(value_enum)]
+        shell: Shell,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]

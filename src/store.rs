@@ -2,9 +2,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::task::Task;
+use crate::task::{Priority, Task};
 
 /// Filtre d'affichage des tâches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -22,6 +23,36 @@ impl Filter {
             Filter::Pending => !task.done,
             Filter::Done => task.done,
         }
+    }
+}
+
+/// Nouvelle valeur d'échéance lors d'une modification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DueChange {
+    #[default]
+    Keep,
+    Set(NaiveDate),
+    Clear,
+}
+
+/// Modification partielle d'une tâche.
+#[derive(Debug, Default)]
+pub struct TaskUpdate {
+    pub title: Option<String>,
+    pub priority: Option<Priority>,
+    pub due: DueChange,
+    pub add_tags: Vec<String>,
+    pub remove_tags: Vec<String>,
+}
+
+impl TaskUpdate {
+    /// Vrai si aucune modification n'est demandée.
+    pub fn is_empty(&self) -> bool {
+        self.title.is_none()
+            && self.priority.is_none()
+            && self.due == DueChange::Keep
+            && self.add_tags.is_empty()
+            && self.remove_tags.is_empty()
     }
 }
 
@@ -72,17 +103,69 @@ impl Store {
     }
 
     /// Ajoute une tâche et renvoie sa copie.
-    pub fn add(&mut self, title: &str) -> Result<Task> {
+    pub fn add(
+        &mut self,
+        title: &str,
+        priority: Priority,
+        due: Option<NaiveDate>,
+        tags: &[String],
+    ) -> Result<Task> {
         let title = title.trim();
         if title.is_empty() {
             bail!("le titre d'une tâche ne peut pas être vide");
         }
+        let tags = normalize_tags(tags)?;
 
-        let task = Task::new(self.next_id.max(1), title);
+        let mut task = Task::new(self.next_id.max(1), title);
+        task.priority = priority;
+        task.due = due;
+        task.tags = tags;
+
         self.next_id = task.id + 1;
         self.tasks.push(task.clone());
 
         Ok(task)
+    }
+
+    /// Applique une modification partielle à une tâche.
+    pub fn update(&mut self, id: u64, update: &TaskUpdate) -> Result<Task> {
+        if update.is_empty() {
+            bail!("aucune modification demandée");
+        }
+
+        let added_tags = normalize_tags(&update.add_tags)?;
+        let removed_tags = normalize_tags(&update.remove_tags)?;
+
+        let task = self.get_mut(id)?;
+
+        if let Some(title) = &update.title {
+            let title = title.trim();
+            if title.is_empty() {
+                bail!("le titre d'une tâche ne peut pas être vide");
+            }
+            task.title = title.to_owned();
+        }
+
+        if let Some(priority) = update.priority {
+            task.priority = priority;
+        }
+
+        match update.due {
+            DueChange::Keep => {}
+            DueChange::Set(due) => task.due = Some(due),
+            DueChange::Clear => task.due = None,
+        }
+
+        for tag in added_tags {
+            if !task.tags.contains(&tag) {
+                task.tags.push(tag);
+            }
+        }
+        for tag in &removed_tags {
+            task.tags.retain(|existing| existing != tag);
+        }
+
+        Ok(task.clone())
     }
 
     /// Marque une tâche comme terminée.
@@ -110,19 +193,6 @@ impl Store {
         Ok(self.tasks.remove(index))
     }
 
-    /// Modifie le titre d'une tâche.
-    pub fn edit(&mut self, id: u64, title: &str) -> Result<Task> {
-        let title = title.trim();
-        if title.is_empty() {
-            bail!("le titre d'une tâche ne peut pas être vide");
-        }
-
-        let task = self.get_mut(id)?;
-        task.title = title.to_owned();
-
-        Ok(task.clone())
-    }
-
     /// Supprime toutes les tâches terminées et renvoie leur nombre.
     pub fn clear_done(&mut self) -> usize {
         let before = self.tasks.len();
@@ -132,12 +202,31 @@ impl Store {
 
     /// Renvoie les tâches correspondant au filtre, triées par identifiant.
     pub fn tasks(&self, filter: Filter) -> Vec<&Task> {
+        self.tasks_with_tag(filter, None)
+    }
+
+    /// Renvoie les tâches correspondant au filtre et, si fourni, à l'étiquette.
+    pub fn tasks_with_tag(&self, filter: Filter, tag: Option<&str>) -> Vec<&Task> {
+        let tag = match tag {
+            Some(tag) => match normalize_tag(tag) {
+                Ok(tag) => Some(tag),
+                Err(_) => return Vec::new(),
+            },
+            None => None,
+        };
+
         let mut tasks: Vec<&Task> = self
             .tasks
             .iter()
-            .filter(|task| filter.matches(task))
+            .filter(|task| {
+                filter.matches(task)
+                    && tag
+                        .as_ref()
+                        .is_none_or(|wanted| task.tags.iter().any(|tag| tag == wanted))
+            })
             .collect();
         tasks.sort_by_key(|task| task.id);
+
         tasks
     }
 
@@ -180,6 +269,29 @@ impl Store {
     }
 }
 
+/// Normalise une étiquette : sans `#`, sans espaces superflus, en minuscules.
+pub fn normalize_tag(tag: &str) -> Result<String> {
+    let tag = tag.trim().trim_start_matches('#').trim();
+    if tag.is_empty() {
+        bail!("une étiquette ne peut pas être vide");
+    }
+    if tag.chars().any(char::is_whitespace) {
+        bail!("l'étiquette « {tag} » ne peut pas contenir d'espace");
+    }
+    Ok(tag.to_lowercase())
+}
+
+fn normalize_tags(tags: &[String]) -> Result<Vec<String>> {
+    let mut normalized: Vec<String> = Vec::with_capacity(tags.len());
+    for tag in tags {
+        let tag = normalize_tag(tag)?;
+        if !normalized.contains(&tag) {
+            normalized.push(tag);
+        }
+    }
+    Ok(normalized)
+}
+
 fn temporary_path(path: &Path) -> PathBuf {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
@@ -197,16 +309,26 @@ mod tests {
         (dir, path)
     }
 
+    fn add(store: &mut Store, title: &str) {
+        store
+            .add(title, Priority::Normal, None, &[])
+            .expect("ajout de tâche");
+    }
+
+    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(year, month, day).unwrap()
+    }
+
     #[test]
     fn add_assigns_incrementing_ids() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
 
-        let first = store.add("Première").unwrap();
-        let second = store.add("Deuxième").unwrap();
+        let first = store.add("Première", Priority::Normal, None, &[]).unwrap();
+        add(&mut store, "Deuxième");
 
         assert_eq!(first.id, 1);
-        assert_eq!(second.id, 2);
+        assert_eq!(store.get(2).unwrap().title, "Deuxième");
         assert_eq!(store.len(), 2);
         assert_eq!(store.pending_count(), 2);
     }
@@ -216,7 +338,9 @@ mod tests {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
 
-        let task = store.add("  Acheter du pain  ").unwrap();
+        let task = store
+            .add("  Acheter du pain  ", Priority::Normal, None, &[])
+            .unwrap();
 
         assert_eq!(task.title, "Acheter du pain");
     }
@@ -226,16 +350,65 @@ mod tests {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
 
-        assert!(store.add("").is_err());
-        assert!(store.add("   ").is_err());
+        assert!(store.add("", Priority::Normal, None, &[]).is_err());
+        assert!(store.add("   ", Priority::Normal, None, &[]).is_err());
         assert!(store.is_empty());
     }
 
     #[test]
-    fn save_then_open_roundtrips() {
+    fn add_stores_priority_due_and_normalized_tags() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("Persister").unwrap();
+        let tags = vec![
+            "#Maison".to_owned(),
+            "  maison ".to_owned(),
+            "Boulot".to_owned(),
+        ];
+
+        let task = store
+            .add(
+                "Tâche complète",
+                Priority::High,
+                Some(date(2026, 12, 15)),
+                &tags,
+            )
+            .unwrap();
+
+        assert_eq!(task.priority, Priority::High);
+        assert_eq!(task.due, Some(date(2026, 12, 15)));
+        assert_eq!(task.tags, vec!["maison", "boulot"]);
+    }
+
+    #[test]
+    fn add_rejects_invalid_tags() {
+        let (_dir, path) = temp_store();
+        let mut store = Store::open(&path).unwrap();
+
+        assert!(
+            store
+                .add("T", Priority::Normal, None, &["   #  ".to_owned()])
+                .is_err()
+        );
+        assert!(
+            store
+                .add("T", Priority::Normal, None, &["mon tag".to_owned()])
+                .is_err()
+        );
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn save_then_open_roundtrips_metadata() {
+        let (_dir, path) = temp_store();
+        let mut store = Store::open(&path).unwrap();
+        store
+            .add(
+                "Persister",
+                Priority::Low,
+                Some(date(2027, 1, 3)),
+                &["maison".to_owned()],
+            )
+            .unwrap();
         store.complete(1).unwrap();
         store.save(&path).unwrap();
 
@@ -243,16 +416,31 @@ mod tests {
         let task = reloaded.get(1).unwrap();
 
         assert_eq!(task.title, "Persister");
+        assert_eq!(task.priority, Priority::Low);
+        assert_eq!(task.due, Some(date(2027, 1, 3)));
+        assert_eq!(task.tags, vec!["maison"]);
         assert!(task.done);
         assert!(task.completed_at.is_some());
         assert_eq!(reloaded.done_count(), 1);
     }
 
     #[test]
+    fn save_creates_parent_directories_and_cleans_up_temporary_file() {
+        let (dir, _path) = temp_store();
+        let path = dir.path().join("nested/deep/tasks.json");
+        let store = Store::default();
+
+        store.save(&path).unwrap();
+
+        assert!(path.exists());
+        assert!(!dir.path().join("nested/deep/tasks.json.tmp").exists());
+    }
+
+    #[test]
     fn complete_and_reopen_are_idempotent() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("Basculer").unwrap();
+        add(&mut store, "Basculer");
 
         let completed = store.complete(1).unwrap();
         assert!(completed.done);
@@ -267,23 +455,23 @@ mod tests {
     fn unknown_id_is_an_error() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("Seule tâche").unwrap();
+        add(&mut store, "Seule tâche");
 
         let error = store.complete(99).unwrap_err().to_string();
 
         assert!(error.contains("#99"));
         assert!(store.remove(99).is_err());
         assert!(store.reopen(99).is_err());
-        assert!(store.edit(99, "nouveau").is_err());
+        assert!(store.update(99, &TaskUpdate::default()).is_err());
     }
 
     #[test]
     fn filter_selects_the_right_tasks() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("En cours").unwrap();
-        store.add("Terminée").unwrap();
-        store.add("Encore en cours").unwrap();
+        add(&mut store, "En cours");
+        add(&mut store, "Terminée");
+        add(&mut store, "Encore en cours");
         store.complete(2).unwrap();
 
         let pending: Vec<u64> = store.tasks(Filter::Pending).iter().map(|t| t.id).collect();
@@ -296,10 +484,31 @@ mod tests {
     }
 
     #[test]
+    fn filter_by_tag_is_case_insensitive() {
+        let (_dir, path) = temp_store();
+        let mut store = Store::open(&path).unwrap();
+        store
+            .add("Maison", Priority::Normal, None, &["Maison".to_owned()])
+            .unwrap();
+        store
+            .add("Boulot", Priority::Normal, None, &["boulot".to_owned()])
+            .unwrap();
+
+        let filtered: Vec<u64> = store
+            .tasks_with_tag(Filter::All, Some("#MAISON"))
+            .iter()
+            .map(|t| t.id)
+            .collect();
+
+        assert_eq!(filtered, vec![1]);
+        assert!(store.tasks_with_tag(Filter::All, Some("")).is_empty());
+    }
+
+    #[test]
     fn remove_deletes_task() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("À supprimer").unwrap();
+        add(&mut store, "À supprimer");
 
         let removed = store.remove(1).unwrap();
 
@@ -311,11 +520,11 @@ mod tests {
     fn removed_ids_are_not_reused() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("Un").unwrap();
-        store.add("Deux").unwrap();
+        add(&mut store, "Un");
+        add(&mut store, "Deux");
         store.remove(2).unwrap();
 
-        let next = store.add("Trois").unwrap();
+        let next = store.add("Trois", Priority::Normal, None, &[]).unwrap();
 
         assert_eq!(next.id, 3);
     }
@@ -324,9 +533,9 @@ mod tests {
     fn clear_done_keeps_pending_tasks() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("Un").unwrap();
-        store.add("Deux").unwrap();
-        store.add("Trois").unwrap();
+        add(&mut store, "Un");
+        add(&mut store, "Deux");
+        add(&mut store, "Trois");
         store.complete(1).unwrap();
         store.complete(3).unwrap();
 
@@ -338,14 +547,81 @@ mod tests {
     }
 
     #[test]
-    fn edit_changes_title_and_rejects_empty() {
+    fn update_changes_all_fields() {
         let (_dir, path) = temp_store();
         let mut store = Store::open(&path).unwrap();
-        store.add("Ancien titre").unwrap();
+        add(&mut store, "Ancien titre");
 
-        let edited = store.edit(1, "  Nouveau titre  ").unwrap();
-        assert_eq!(edited.title, "Nouveau titre");
-        assert!(store.edit(1, "  ").is_err());
+        let update = TaskUpdate {
+            title: Some("  Nouveau titre  ".to_owned()),
+            priority: Some(Priority::High),
+            due: DueChange::Set(date(2026, 12, 20)),
+            add_tags: vec!["#Travail".to_owned(), "travail".to_owned()],
+            remove_tags: vec![],
+        };
+        let task = store.update(1, &update).unwrap();
+
+        assert_eq!(task.title, "Nouveau titre");
+        assert_eq!(task.priority, Priority::High);
+        assert_eq!(task.due, Some(date(2026, 12, 20)));
+        assert_eq!(task.tags, vec!["travail"]);
+    }
+
+    #[test]
+    fn update_can_clear_due_date_and_remove_tags() {
+        let (_dir, path) = temp_store();
+        let mut store = Store::open(&path).unwrap();
+        store
+            .add(
+                "Tâche",
+                Priority::Normal,
+                Some(date(2026, 12, 20)),
+                &["maison".to_owned(), "urgent".to_owned()],
+            )
+            .unwrap();
+
+        let update = TaskUpdate {
+            due: DueChange::Clear,
+            remove_tags: vec!["#MAISON".to_owned()],
+            ..TaskUpdate::default()
+        };
+        let task = store.update(1, &update).unwrap();
+
+        assert!(task.due.is_none());
+        assert_eq!(task.tags, vec!["urgent"]);
+    }
+
+    #[test]
+    fn update_requires_at_least_one_change() {
+        let (_dir, path) = temp_store();
+        let mut store = Store::open(&path).unwrap();
+        add(&mut store, "Tâche");
+
+        let error = store
+            .update(1, &TaskUpdate::default())
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("aucune modification"));
+    }
+
+    #[test]
+    fn update_rejects_empty_title_and_invalid_tags() {
+        let (_dir, path) = temp_store();
+        let mut store = Store::open(&path).unwrap();
+        add(&mut store, "Tâche");
+
+        let empty_title = TaskUpdate {
+            title: Some("   ".to_owned()),
+            ..TaskUpdate::default()
+        };
+        assert!(store.update(1, &empty_title).is_err());
+
+        let bad_tag = TaskUpdate {
+            add_tags: vec!["deux mots".to_owned()],
+            ..TaskUpdate::default()
+        };
+        assert!(store.update(1, &bad_tag).is_err());
     }
 
     #[test]
@@ -378,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_file_without_next_id_is_repaired() {
+    fn legacy_file_without_next_id_or_new_fields_is_repaired() {
         let (_dir, path) = temp_store();
         fs::write(
             &path,
@@ -387,7 +663,12 @@ mod tests {
         .unwrap();
 
         let mut store = Store::open(&path).unwrap();
-        let task = store.add("Nouvelle").unwrap();
+        let legacy = store.get(5).unwrap();
+        assert_eq!(legacy.priority, Priority::Normal);
+        assert!(legacy.due.is_none());
+        assert!(legacy.tags.is_empty());
+
+        let task = store.add("Nouvelle", Priority::Normal, None, &[]).unwrap();
 
         assert_eq!(task.id, 6);
         assert_eq!(store.len(), 2);
